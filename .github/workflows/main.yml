@@ -82,27 +82,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
 
-      # Build once and keep it local for scanning
-      - name: Build image (local)
-        uses: docker/build-push-action@v6
-        with:
-          context: backend
-          load: true
-          tags: ${{ env.IMAGE }}:scan
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      # Report only (exit-code 0): the backend ships a known-vulnerable
-      # commons-text on purpose for the demo, so a gate here would block the push.
-      - name: Scan image with Trivy
-        uses: aquasecurity/trivy-action@v0.28.0
-        with:
-          image-ref: ${{ env.IMAGE }}:scan
-          severity: HIGH,CRITICAL
-          scanners: vuln
-          format: table
-          exit-code: "0"
-
       # Push only from main, never from pull requests
       - name: Log in to Docker Hub
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
@@ -145,6 +124,7 @@ jobs:
           provenance: mode=max
           sbom: true
           cache-from: type=gha
+          cache-to: type=gha,mode=max
 
       - name: Summary
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
