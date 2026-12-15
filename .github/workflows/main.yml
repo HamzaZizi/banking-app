@@ -21,7 +21,7 @@ env:
 
 jobs:
   test:
-    runs-on: ubuntu-latest 
+    runs-on: ubuntu-latest  
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -38,6 +38,7 @@ jobs:
           name: backend-test-reports
           path: backend/target/surefire-reports
 
+  # SARIF is saved as an artifact so Harness STO can download and ingest it
   sast-semgrep:
     runs-on: ubuntu-latest
     container: semgrep/semgrep:latest
@@ -72,6 +73,12 @@ jobs:
       - uses: github/codeql-action/analyze@v3
         with:
           category: /language:java-kotlin
+          output: codeql-results   # also write SARIF to disk for Harness
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: codeql-sarif
+          path: codeql-results
 
   image:
     needs: [test, sast-semgrep, codeql]
@@ -156,8 +163,10 @@ jobs:
             --arg commit "$GITHUB_SHA" \
             --arg branch "$GITHUB_REF_NAME" \
             --arg run_id "$GITHUB_RUN_NUMBER" \
+            --arg gha_run_id "$GITHUB_RUN_ID" \
+            --arg repo "$GITHUB_REPOSITORY" \
             --arg run_url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-            '{tag:$tag, image:$image, digest:$digest, commit:$commit, branch:$branch, run_id:$run_id, run_url:$run_url}' > payload.json
+            '{tag:$tag, image:$image, digest:$digest, commit:$commit, branch:$branch, run_id:$run_id, gha_run_id:$gha_run_id, repo:$repo, run_url:$run_url}' > payload.json
           cat payload.json
           curl -sS --fail-with-body -X POST \
             -H "Content-Type: application/json" -H "X-Source: github-actions" \
