@@ -95,7 +95,7 @@ jobs:
       # Report only (exit-code 0): the backend ships a known-vulnerable
       # commons-text on purpose for the demo, so a gate here would block the push.
       - name: Scan image with Trivy
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.28.0
         with:
           image-ref: ${{ env.IMAGE }}:scan
           severity: HIGH,CRITICAL
