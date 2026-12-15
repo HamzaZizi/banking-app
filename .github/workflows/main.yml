@@ -3,18 +3,19 @@ name: banking-app-backend-ci
 on:
   push:
     branches: [main]
-    paths: ["backend/**", ".github/workflows/ci.yml"]
+    paths: ["backend/**", ".github/workflows/main.yml"]
   pull_request:
     branches: [main]
-    paths: ["backend/**", ".github/workflows/ci.yml"]
+    paths: ["backend/**", ".github/workflows/main.yml"]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 env:
-  # Repo variable, e.g. myregistry.azurecr.io
-  ACR_LOGIN_SERVER: ${{ vars.ACR_LOGIN_SERVER }}
+  # Docker Hub is the only registry we push to
+  # Namespace is not secret (a secret would be masked as *** in logs/payload)
+  REGISTRY_IMAGE: ${{ vars.DOCKERHUB_NAMESPACE || 'hamzaziziharness' }}/banking-app-backend
   IMAGE: banking-app-backend
   IMAGE_TAG: 1.0.${{ github.run_number }}
 
@@ -103,25 +104,57 @@ jobs:
           exit-code: "0"
 
       # Push only from main, never from pull requests
-      - name: Log in to ACR
+      - name: Log in to Docker Hub
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
-          registry: ${{ env.ACR_LOGIN_SERVER }}
-          username: ${{ secrets.ACR_USERNAME }}
-          password: ${{ secrets.ACR_PASSWORD }}
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Push to ACR
+      # Annotate the artifact: OCI labels (image config) and annotations (manifest)
+      # carry source repo, commit SHA, version, and build time
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY_IMAGE }}
+          tags: |
+            type=raw,value=${{ env.IMAGE_TAG }}
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.title=${{ env.IMAGE }}
+            org.opencontainers.image.version=${{ env.IMAGE_TAG }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            io.harness.branch=${{ github.ref_name }}
+            io.harness.run-number=${{ github.run_number }}
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
+
+      - name: Push to Docker Hub
         id: push
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: docker/build-push-action@v6
         with:
           context: backend
           push: true
-          tags: |
-            ${{ env.ACR_LOGIN_SERVER }}/${{ env.IMAGE }}:${{ env.IMAGE_TAG }}
-            ${{ env.ACR_LOGIN_SERVER }}/${{ env.IMAGE }}:latest
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          provenance: mode=max
+          sbom: true
           cache-from: type=gha
+
+      - name: Summary
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          {
+            echo "### Pushed to Docker Hub"
+            echo "- Image: \`${REGISTRY_IMAGE}:${IMAGE_TAG}\`"
+            echo "- Digest: \`${{ steps.push.outputs.digest }}\`"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # ---------- NOTIFY HARNESS (custom webhook trigger) ----------
   notify-harness:
@@ -132,12 +165,13 @@ jobs:
       - name: Call Harness webhook
         env:
           HARNESS_WEBHOOK_URL: ${{ secrets.HARNESS_WEBHOOK_URL }}
+          REGISTRY_IMAGE: ${{ env.REGISTRY_IMAGE }}
           DIGEST: ${{ needs.image.outputs.digest }}
         run: |
           test -n "$HARNESS_WEBHOOK_URL" || { echo "HARNESS_WEBHOOK_URL secret is not set"; exit 1; }
           jq -n \
             --arg tag "$IMAGE_TAG" \
-            --arg image "$ACR_LOGIN_SERVER/$IMAGE" \
+            --arg image "$REGISTRY_IMAGE" \
             --arg digest "$DIGEST" \
             --arg commit "$GITHUB_SHA" \
             --arg branch "$GITHUB_REF_NAME" \
