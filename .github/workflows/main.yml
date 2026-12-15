@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 env:
-  # Docker Hub is the only registry we push to,
+  # Docker Hub is the only registry we push to
   # Namespace is not secret (a secret would be masked as *** in logs/payload)
   REGISTRY_IMAGE: ${{ vars.DOCKERHUB_NAMESPACE || 'hamzaziziharness' }}/banking-app-backend
   IMAGE: banking-app-backend
