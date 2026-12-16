@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 env:
-  # Docker Hub is the only registry we push to 
+  # Docker Hub is the only registry we push to
   # Namespace is not secret (a secret would be masked as *** in logs/payload)
   REGISTRY_IMAGE: ${{ vars.DOCKERHUB_NAMESPACE || 'hamzaziziharness' }}/banking-app-backend
   IMAGE: banking-app-backend
@@ -21,7 +21,10 @@ env:
 
 jobs:
   test:
-    runs-on: ubuntu-latest  
+    runs-on: ubuntu-latest
+    outputs:
+      tests: ${{ steps.metrics.outputs.tests }}
+      coverage: ${{ steps.metrics.outputs.coverage }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -29,14 +32,36 @@ jobs:
           distribution: temurin
           java-version: "17"
           cache: maven
-      - name: Unit tests
+      # JaCoCo is called by full coordinates, so the pom needs no changes
+      - name: Unit tests with coverage
         working-directory: backend
-        run: mvn -B test
+        run: >
+          mvn -B
+          org.jacoco:jacoco-maven-plugin:0.8.12:prepare-agent
+          test
+          org.jacoco:jacoco-maven-plugin:0.8.12:report
+      - name: Collect test metrics
+        id: metrics
+        working-directory: backend
+        run: |
+          TESTS=$(grep -ho 'tests="[0-9]*"' target/surefire-reports/TEST-*.xml 2>/dev/null \
+            | tr -dc '0-9\n' | awk '{s+=$1} END{print s+0}')
+          if [ -f target/site/jacoco/jacoco.csv ]; then
+            COV=$(awk -F, 'NR>1{m+=$4;c+=$5} END{if(m+c>0) printf "%.1f", 100*c/(m+c); else print "0.0"}' \
+              target/site/jacoco/jacoco.csv)
+          else
+            COV="n/a"   # no JaCoCo data (e.g. pom overrides argLine)
+          fi
+          echo "tests=$TESTS" >> "$GITHUB_OUTPUT"
+          echo "coverage=$COV" >> "$GITHUB_OUTPUT"
+          echo "tests=$TESTS coverage=$COV"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: backend-test-reports
-          path: backend/target/surefire-reports
+          path: |
+            backend/target/surefire-reports
+            backend/target/site/jacoco
 
   # SARIF is saved as an artifact so Harness STO can download and ingest it
   sast-semgrep:
@@ -56,6 +81,8 @@ jobs:
     permissions:
       contents: read
       security-events: write   # needed to upload results to the Security tab
+    outputs:
+      findings: ${{ steps.count.outputs.findings }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -74,6 +101,12 @@ jobs:
         with:
           category: /language:java-kotlin
           output: codeql-results   # also write SARIF to disk for Harness
+      - name: Count CodeQL findings
+        id: count
+        run: |
+          N=$(cat codeql-results/*.sarif | jq -s '[.[].runs[].results[]] | length')
+          echo "findings=$N" >> "$GITHUB_OUTPUT"
+          echo "codeql findings: $N"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -145,7 +178,7 @@ jobs:
 
   # ---------- NOTIFY HARNESS (custom webhook trigger) ----------
   notify-harness:
-    needs: image
+    needs: [image, test, codeql]
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
@@ -154,6 +187,9 @@ jobs:
           HARNESS_WEBHOOK_URL: ${{ secrets.HARNESS_WEBHOOK_URL }}
           REGISTRY_IMAGE: ${{ env.REGISTRY_IMAGE }}
           DIGEST: ${{ needs.image.outputs.digest }}
+          TESTS: ${{ needs.test.outputs.tests }}
+          COVERAGE: ${{ needs.test.outputs.coverage }}
+          CODEQL_FINDINGS: ${{ needs.codeql.outputs.findings }}
         run: |
           test -n "$HARNESS_WEBHOOK_URL" || { echo "HARNESS_WEBHOOK_URL secret is not set"; exit 1; }
           jq -n \
@@ -166,7 +202,10 @@ jobs:
             --arg gha_run_id "$GITHUB_RUN_ID" \
             --arg repo "$GITHUB_REPOSITORY" \
             --arg run_url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-            '{tag:$tag, image:$image, digest:$digest, commit:$commit, branch:$branch, run_id:$run_id, gha_run_id:$gha_run_id, repo:$repo, run_url:$run_url}' > payload.json
+            --arg tests "$TESTS" \
+            --arg coverage "$COVERAGE" \
+            --arg codeql_findings "$CODEQL_FINDINGS" \
+            '{tag:$tag, image:$image, digest:$digest, commit:$commit, branch:$branch, run_id:$run_id, gha_run_id:$gha_run_id, repo:$repo, run_url:$run_url, tests:$tests, coverage:$coverage, codeql_findings:$codeql_findings}' > payload.json
           cat payload.json
           curl -sS --fail-with-body -X POST \
             -H "Content-Type: application/json" -H "X-Source: github-actions" \
