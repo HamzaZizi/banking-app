@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 env:
-  # Docker Hub is the only registry we push to 
+  # Docker Hub is the only registry we push to
   # Namespace is not secret (a secret would be masked as *** in logs/payload)
   REGISTRY_IMAGE: ${{ vars.DOCKERHUB_NAMESPACE || 'hamzaziziharness' }}/banking-app-backend
   IMAGE: banking-app-backend
@@ -161,7 +161,7 @@ jobs:
       # Report only (exit-code 0): the backend ships a known-vulnerable
       # commons-text on purpose for the demo, so a gate here would block the push.
       - name: Scan image with Trivy
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.28.0
         with:
           image-ref: ${{ env.IMAGE }}:scan
           severity: HIGH,CRITICAL
