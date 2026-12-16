@@ -3,10 +3,10 @@ name: banking-app-backend-ci
 on:
   push:
     branches: [main]
-    paths: ["backend/**", ".github/workflows/main.yml"]
+    paths: ["backend/**", ".github/workflows/ci.yml"]
   pull_request:
     branches: [main]
-    paths: ["backend/**", ".github/workflows/main.yml"]
+    paths: ["backend/**", ".github/workflows/ci.yml"]
   workflow_dispatch:
 
 permissions:
@@ -24,6 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tests: ${{ steps.metrics.outputs.tests }}
+      pass_rate: ${{ steps.metrics.outputs.pass_rate }}
       coverage: ${{ steps.metrics.outputs.coverage }}
     steps:
       - uses: actions/checkout@v4
@@ -32,7 +33,6 @@ jobs:
           distribution: temurin
           java-version: "17"
           cache: maven
-      # JaCoCo is called by full coordinates, so the pom needs no changes
       - name: Unit tests with coverage
         working-directory: backend
         run: >
@@ -40,21 +40,46 @@ jobs:
           org.jacoco:jacoco-maven-plugin:0.8.12:prepare-agent
           test
           org.jacoco:jacoco-maven-plugin:0.8.12:report
+
       - name: Collect test metrics
         id: metrics
+        if: always()
         working-directory: backend
         run: |
-          TESTS=$(grep -ho 'tests="[0-9]*"' target/surefire-reports/TEST-*.xml 2>/dev/null \
-            | tr -dc '0-9\n' | awk '{s+=$1} END{print s+0}')
-          if [ -f target/site/jacoco/jacoco.csv ]; then
-            COV=$(awk -F, 'NR>1{m+=$4;c+=$5} END{if(m+c>0) printf "%.1f", 100*c/(m+c); else print "0.0"}' \
-              target/site/jacoco/jacoco.csv)
+          # Sum an attribute (tests / failures / errors / skipped) across all surefire XML files
+          sum() {
+            { grep -ho "$1=\"[0-9]*\"" target/surefire-reports/TEST-*.xml 2>/dev/null || true; } \
+              | grep -o '[0-9]*' | awk '{s+=$1} END{print s+0}'
+          }
+          TOTAL=$(sum tests)
+          FAILED=$(sum failures)
+          ERRORS=$(sum errors)
+          SKIPPED=$(sum skipped)
+
+          EXECUTED=$((TOTAL - SKIPPED))
+          PASSED=$((EXECUTED - FAILED - ERRORS))
+          if [ "$EXECUTED" -gt 0 ]; then
+            PASS_RATE=$(awk -v p="$PASSED" -v e="$EXECUTED" 'BEGIN{printf "%.1f", p*100/e}')
           else
-            COV="n/a"   # no JaCoCo data (e.g. pom overrides argLine)
+            PASS_RATE="n/a"
           fi
-          echo "tests=$TESTS" >> "$GITHUB_OUTPUT"
-          echo "coverage=$COV" >> "$GITHUB_OUTPUT"
-          echo "tests=$TESTS coverage=$COV"
+          echo "total=$TOTAL passed=$PASSED failed=$FAILED errors=$ERRORS skipped=$SKIPPED pass_rate=$PASS_RATE"
+
+          # Instruction coverage % from the JaCoCo CSV (col 4 = missed, col 5 = covered)
+          CSV=target/site/jacoco/jacoco.csv
+          if [ -f "$CSV" ]; then
+            COV=$(awk -F, 'NR>1 {m+=$4; c+=$5} END{ if (m+c>0) printf "%.1f", c*100/(m+c); else print "n/a" }' "$CSV")
+          else
+            COV="n/a"
+          fi
+          echo "coverage=$COV"
+
+          {
+            echo "tests=$TOTAL"
+            echo "pass_rate=$PASS_RATE"
+            echo "coverage=$COV"
+          } >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -63,7 +88,6 @@ jobs:
             backend/target/surefire-reports
             backend/target/site/jacoco
 
-  # SARIF is saved as an artifact so Harness STO can download and ingest it
   sast-semgrep:
     runs-on: ubuntu-latest
     container: semgrep/semgrep:latest
@@ -100,13 +124,15 @@ jobs:
       - uses: github/codeql-action/analyze@v3
         with:
           category: /language:java-kotlin
-          output: codeql-results   # also write SARIF to disk for Harness
+          output: codeql-results
+
       - name: Count CodeQL findings
         id: count
         run: |
           N=$(cat codeql-results/*.sarif | jq -s '[.[].runs[].results[]] | length')
+          echo "CodeQL findings: $N"
           echo "findings=$N" >> "$GITHUB_OUTPUT"
-          echo "codeql findings: $N"
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -121,6 +147,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
+
+      # Build once and keep it local for scanning
+      - name: Build image (local)
+        uses: docker/build-push-action@v6
+        with:
+          context: backend
+          load: true
+          tags: ${{ env.IMAGE }}:scan
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Report only (exit-code 0): the backend ships a known-vulnerable
+      # commons-text on purpose for the demo, so a gate here would block the push.
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE }}:scan
+          severity: HIGH,CRITICAL
+          scanners: vuln
+          format: table
+          exit-code: "0"
 
       # Push only from main, never from pull requests
       - name: Log in to Docker Hub
@@ -164,7 +211,6 @@ jobs:
           provenance: mode=max
           sbom: true
           cache-from: type=gha
-          cache-to: type=gha,mode=max
 
       - name: Summary
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
@@ -188,6 +234,7 @@ jobs:
           REGISTRY_IMAGE: ${{ env.REGISTRY_IMAGE }}
           DIGEST: ${{ needs.image.outputs.digest }}
           TESTS: ${{ needs.test.outputs.tests }}
+          PASS_RATE: ${{ needs.test.outputs.pass_rate }}
           COVERAGE: ${{ needs.test.outputs.coverage }}
           CODEQL_FINDINGS: ${{ needs.codeql.outputs.findings }}
         run: |
@@ -203,9 +250,13 @@ jobs:
             --arg repo "$GITHUB_REPOSITORY" \
             --arg run_url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
             --arg tests "$TESTS" \
+            --arg test_pass_rate "$PASS_RATE" \
             --arg coverage "$COVERAGE" \
             --arg codeql_findings "$CODEQL_FINDINGS" \
-            '{tag:$tag, image:$image, digest:$digest, commit:$commit, branch:$branch, run_id:$run_id, gha_run_id:$gha_run_id, repo:$repo, run_url:$run_url, tests:$tests, coverage:$coverage, codeql_findings:$codeql_findings}' > payload.json
+            '{tag:$tag, image:$image, digest:$digest, commit:$commit, branch:$branch,
+              run_id:$run_id, gha_run_id:$gha_run_id, repo:$repo, run_url:$run_url,
+              tests:$tests, test_pass_rate:$test_pass_rate, coverage:$coverage,
+              codeql_findings:$codeql_findings}' > payload.json
           cat payload.json
           curl -sS --fail-with-body -X POST \
             -H "Content-Type: application/json" -H "X-Source: github-actions" \
